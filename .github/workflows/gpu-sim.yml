@@ -1,0 +1,75 @@
+name: CUDA tests (simulated H100)
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# the FP32 SGEMM, BF16 BGEMM and fused-kernel correctness tests for PTX
+# (compute_90) and runs them on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). The simulator is functional
+# only (no timing) and does not replace testing on real sm_89 hardware.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "blas/**"
+      - "kernels/**"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-sim:
+    name: CUDA 13.0, simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      # The Makefiles default to sm_89, which the simulator cannot run as SASS.
+      # ARCH=compute_90 builds PTX only; the simulator needs a shared cudart.
+      - name: Build tests
+        run: |
+          make -C blas/tests -j3 sgemm_test bgemm_test \
+            NVCC="/usr/local/cuda-13.0/bin/nvcc -cudart shared" ARCH=compute_90
+          make -C kernels/tests -j3 kernels_test \
+            NVCC="/usr/local/cuda-13.0/bin/nvcc -cudart shared" ARCH=compute_90
+
+      - name: Run tests
+        run: |
+          set -u
+          fail=0
+          run_one() {
+            dir="$1"; exe="$2"
+            echo "::group::$exe"
+            rc=0
+            (cd "$dir" && timeout -s KILL 3000 vgpu run --counters "./$exe") \
+              > "$exe.out" 2> "$exe.err" || rc=$?
+            cat "$exe.out"
+            echo "--- stderr ---"
+            cat "$exe.err"
+            echo "::endgroup::"
+            echo "$exe: exit code $rc, $(grep -c ' PASS$' "$exe.out" || true) PASS lines"
+            if [ "$rc" -ne 0 ]; then echo "FAILED: $exe exit code $rc"; fail=1; return; fi
+            if grep -q 'ALL PASSED' "$exe.out"; then :; else echo "FAILED: $exe has no ALL PASSED line"; fail=1; fi
+            if grep -E 'FAIL|SOME FAILED|CUDA error' "$exe.out"; then fail=1; fi
+            if grep -E 'VirtualGPU error' "$exe.out" "$exe.err"; then fail=1; fi
+            if grep -E 'H100' "$exe.out" "$exe.err" >/dev/null; then :; else echo "FAILED: simulated H100 not reported"; fail=1; fi
+            if grep -E 'SKIP|skipped' "$exe.out" "$exe.err"; then fail=1; fi
+          }
+          run_one blas/tests sgemm_test
+          run_one blas/tests bgemm_test
+          run_one kernels/tests kernels_test
+          exit $fail
