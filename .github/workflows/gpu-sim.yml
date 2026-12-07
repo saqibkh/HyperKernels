@@ -7,6 +7,8 @@ name: CUDA tests (simulated H100)
 # only (no timing) and does not replace testing on real sm_89 hardware.
 
 on:
+  push:
+    branches: [verify-gpu-sim]
   workflow_dispatch:
   pull_request:
     paths:
